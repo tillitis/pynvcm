@@ -80,7 +80,7 @@ class IceFlasher:
 
         # Check the device firmware version
         bcd_device = self.handle.getDevice().getbcdDevice()
-        if bcd_device != 0x0200:
+        if bcd_device < 0x0200:
             raise OSError(
                 'Pico firmware version out of date- please upgrade')
 
