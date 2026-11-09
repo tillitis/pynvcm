@@ -27,6 +27,7 @@
 """NVCM programming tool for iCE40 FPGAs"""
 
 import os
+import signal
 import sys
 import struct
 from time import sleep
@@ -646,6 +647,20 @@ def sleep_flash(pins: dict, spi_speed: int,
     assert_bytes_equal('flash_sleep', bytes([0xff, 0xff, 0xff]), data)
 
 
+def release_pins(flasher: IceFlasher, pins: dict) -> None:
+    """Return every target-facing programmer pin to an input.
+
+    Runs on every exit, so the programmer never keeps driving SPI and CRESET
+    into a target that is about to be re-powered or re-routed. 5v_en is left
+    alone: with --external-power it already is an input, and otherwise it
+    powers the target, which --boot expects to keep running. As with iceprog,
+    a released CRESET is held up by the target's own pull-up.
+    """
+    for name, pin in pins.items():
+        if name != '5v_en':
+            flasher.gpio_set_direction(pin, False)
+
+
 if __name__ == "__main__":
 
     import argparse
@@ -749,54 +764,68 @@ if __name__ == "__main__":
         'cdne': 15
     }
 
-    if args.sleep_flash:
-        sleep_flash(tp1_pins, args.spi_speed,
-                    external_power=args.external_power)
+    # A supervisor's timeout sends SIGTERM: turn it into SystemExit so the
+    # finally below still runs.
+    signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
 
-    nvcm = Nvcm(
-        tp1_pins,
-        args.spi_speed,
-        debug=args.verbose,
-        external_power=args.external_power)
-    nvcm.power_on()
+    nvcm = None
+    try:
+        if args.sleep_flash:
+            sleep_flash(tp1_pins, args.spi_speed,
+                        external_power=args.external_power)
 
-    # # Turn on ICE40 in CRAM boot mode
-    nvcm.init()
-    nvcm.nvcm_enable()
+        nvcm = Nvcm(
+            tp1_pins,
+            args.spi_speed,
+            debug=args.verbose,
+            external_power=args.external_power)
+        nvcm.power_on()
 
-    if args.read_info:
-        nvcm.info()
+        # # Turn on ICE40 in CRAM boot mode
+        nvcm.init()
+        nvcm.nvcm_enable()
 
-    if args.write_file:
-        with open(args.write_file, "rb") as in_file:
-            bitstream = in_file.read()
-        print(f"read {len(bitstream)} bytes")
-        cmds = pybin2nvcm(bitstream)
+        if args.read_info:
+            nvcm.info()
 
-        if not args.ignore_blank:
-            nvcm.trim_blank_check()
-            # how much should we check?
-            nvcm.blank_check(100000)
+        if args.write_file:
+            with open(args.write_file, "rb") as in_file:
+                bitstream = in_file.read()
+            print(f"read {len(bitstream)} bytes")
+            cmds = pybin2nvcm(bitstream)
 
-        # this is it!
-        nvcm.program(cmds)
+            if not args.ignore_blank:
+                nvcm.trim_blank_check()
+                # how much should we check?
+                nvcm.blank_check(100000)
 
-        # update the trim to boot from nvcm
-        nvcm.trim_program()
+            # this is it!
+            nvcm.program(cmds)
 
-    if args.read_file:
-        # read back after writing to the NVCM
-        nvcm.read_file(args.read_file, 104090)
+            # update the trim to boot from nvcm
+            nvcm.trim_program()
 
-    if args.verify_file:
-        # read back after writing to the NVCM
-        nvcm.verify(args.verify_file)
+        if args.read_file:
+            # read back after writing to the NVCM
+            nvcm.read_file(args.read_file, 104090)
 
-    if args.set_secure:
-        nvcm.trim_secure()
+        if args.verify_file:
+            # read back after writing to the NVCM
+            nvcm.verify(args.verify_file)
 
-    if args.do_boot:
-        # hold reset low for half a second
-        nvcm.enable(True, False)
-        sleep(0.5)
-        nvcm.enable(True, True)
+        if args.set_secure:
+            nvcm.trim_secure()
+
+        if args.do_boot:
+            # hold reset low for half a second
+            nvcm.enable(True, False)
+            sleep(0.5)
+            nvcm.enable(True, True)
+    finally:
+        try:
+            # sleep_flash()'s own flasher has been closed by now, so a new
+            # one can claim the device if Nvcm never got that far.
+            release_pins(nvcm.flasher if nvcm else IceFlasher(), tp1_pins)
+        except Exception as e:
+            print(f"warning: could not release programmer pins: {e}",
+                  file=sys.stderr)
